@@ -7,6 +7,7 @@ namespace stillpalm {
 struct AppSettings {
     Preset preset = Preset::Practice;
     AudioMode audio_mode = AudioMode::Chime;
+    IndicatorMode indicator_mode = IndicatorMode::RollingBall;
 };
 
 class SettingsStore {

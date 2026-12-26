@@ -1,4 +1,5 @@
 #include "ahrs_filter.hpp"
+#include "app_controller.hpp"
 #include "level_monitor.hpp"
 
 #include <cmath>
@@ -238,6 +239,129 @@ void test_hysteresis_cooldown_rearm() {
     std::printf("[PASS] test_hysteresis_cooldown_rearm (chimes=%u)\n", r10.snapshot.chime_count);
 }
 
+// 6. IndicatorMode reticle projection: RollingBall inverts both X and Y relative to SpiritLevel
+void test_indicator_projection() {
+    const Vec3 g_rel{0.3f, 0.4f, 0.866f};  // xy_mag = 0.5
+    const Vec2 bubble = project_reticle(g_rel, 7.5f, 15.0f, IndicatorMode::SpiritLevel);
+    const Vec2 ball   = project_reticle(g_rel, 7.5f, 15.0f, IndicatorMode::RollingBall);
+
+    // At 7.5 / 15.0 = 0.5 radial fraction:
+    // SpiritLevel: (+0.3/0.5 * 0.5, -0.4/0.5 * 0.5) = (+0.3, -0.4)
+    CHECK_NEAR(bubble.x,  0.3f, 1e-4f);
+    CHECK_NEAR(bubble.y, -0.4f, 1e-4f);
+
+    // RollingBall: exact inversion on both axes -> (-0.3, +0.4)
+    CHECK_NEAR(ball.x, -bubble.x, 1e-5f);
+    CHECK_NEAR(ball.y, -bubble.y, 1e-5f);
+
+    // Clamped to unit radius beyond threshold
+    const Vec2 clamped = project_reticle({1.0f, 0.0f, 0.0f}, 40.0f, 15.0f, IndicatorMode::RollingBall);
+    CHECK_NEAR(clamped.x, -1.0f, 1e-4f);
+    CHECK_NEAR(clamped.y,  0.0f, 1e-4f);
+
+    std::printf("[PASS] test_indicator_projection (bubble=[%.2f,%.2f], ball=[%.2f,%.2f])\n",
+                bubble.x, bubble.y, ball.x, ball.y);
+}
+
+// 7. AppController 3-state machine (Active / Paused / TareMode) & release consumption after hold
+void test_app_controller_state_machine() {
+    AppController ctrl(Preset::Practice, AudioMode::Chime, IndicatorMode::RollingBall, 700);
+    CHECK(ctrl.mode() == AppMode::Active);
+    CHECK(!ctrl.chimes_suppressed());
+    CHECK(ctrl.indicator_mode() == IndicatorMode::RollingBall);
+
+    // BtnA short press (< 700 ms): Active -> Paused
+    ctrl.update(true, false, 100);
+    auto a1 = ctrl.update(false, false, 300);
+    CHECK(a1.mode_changed);
+    CHECK(ctrl.mode() == AppMode::Paused);
+    CHECK(ctrl.chimes_suppressed());
+
+    // BtnA long press (>= 700 ms) from Paused -> TareMode; release MUST be consumed (no tare!)
+    ctrl.update(true, false, 1000);
+    auto a2 = ctrl.update(true, false, 1700);
+    CHECK(a2.mode_changed);
+    CHECK(a2.play_tare_tink);
+    CHECK(!a2.request_tare);
+    CHECK(ctrl.mode() == AppMode::TareMode);
+    CHECK(ctrl.chimes_suppressed());
+
+    // Releasing BtnA after hold must NOT trigger a tare
+    auto a3 = ctrl.update(false, false, 1800);
+    CHECK(!a3.request_tare);
+    CHECK(!a3.mode_changed);
+    CHECK(ctrl.mode() == AppMode::TareMode);
+
+    // Inside TareMode: BtnA short press triggers tare + TARED banner
+    ctrl.update(true, false, 2000);
+    auto a4 = ctrl.update(false, false, 2150);
+    CHECK(a4.request_tare);
+    CHECK(a4.play_tare_tink);
+    CHECK(a4.banner == BannerNotice::Tared);
+    CHECK(ctrl.mode() == AppMode::TareMode);
+
+    // Inside TareMode: BtnB short press toggles RollingBall -> SpiritLevel (BUBBLE)
+    ctrl.update(false, true, 2300);
+    auto b1 = ctrl.update(false, false, 2450);
+    CHECK(b1.settings_changed);
+    CHECK(b1.banner == BannerNotice::Bubble);
+    CHECK(ctrl.indicator_mode() == IndicatorMode::SpiritLevel);
+
+    // Toggle back SpiritLevel -> RollingBall (BALL)
+    ctrl.update(false, true, 2600);
+    auto b2 = ctrl.update(false, false, 2750);
+    CHECK(b2.settings_changed);
+    CHECK(b2.banner == BannerNotice::Ball);
+    CHECK(ctrl.indicator_mode() == IndicatorMode::RollingBall);
+
+    // Inside TareMode: BtnB long press cycles AudioMode (Chime -> Soft) and consumes release
+    ctrl.update(false, true, 3000);
+    auto b3 = ctrl.update(false, true, 3700);
+    CHECK(b3.settings_changed);
+    CHECK(b3.play_tare_tink);
+    CHECK(ctrl.audio_mode() == AudioMode::Soft);
+    auto b4 = ctrl.update(false, false, 3800);
+    CHECK(!b4.settings_changed);
+    CHECK(ctrl.indicator_mode() == IndicatorMode::RollingBall);  // Release did NOT toggle indicator!
+
+    // BtnA long press exits TareMode back to prior state (Paused) and consumes release
+    ctrl.update(true, false, 4000);
+    auto a5 = ctrl.update(true, false, 4700);
+    CHECK(a5.mode_changed);
+    CHECK(a5.play_tare_tink);
+    CHECK(ctrl.mode() == AppMode::Paused);
+    auto a6 = ctrl.update(false, false, 4800);
+    CHECK(!a6.mode_changed);
+    CHECK(ctrl.mode() == AppMode::Paused);  // Release did NOT toggle to Active!
+
+    // BtnA short press resumes Active
+    ctrl.update(true, false, 5000);
+    auto a7 = ctrl.update(false, false, 5150);
+    CHECK(a7.mode_changed);
+    CHECK(ctrl.mode() == AppMode::Active);
+    CHECK(!ctrl.chimes_suppressed());
+
+    // Normal mode: BtnB short press cycles Preset (Practice -> Relaxed -> Strict)
+    ctrl.update(false, true, 5300);
+    auto b5 = ctrl.update(false, false, 5450);
+    CHECK(b5.settings_changed);
+    CHECK(ctrl.preset() == Preset::Relaxed);
+
+    // Enter TareMode from Active and exit -> restores Active
+    ctrl.update(true, false, 6000);
+    ctrl.update(true, false, 6700);
+    CHECK(ctrl.mode() == AppMode::TareMode);
+    ctrl.update(false, false, 6800);
+    ctrl.update(true, false, 7000);
+    ctrl.update(true, false, 7700);
+    CHECK(ctrl.mode() == AppMode::Active);
+    auto a8 = ctrl.update(false, false, 7800);
+    CHECK(!a8.mode_changed);
+    CHECK(ctrl.mode() == AppMode::Active);
+
+    std::printf("[PASS] test_app_controller_state_machine\n");
+}
+
 }  // namespace
 
 int main() {
@@ -246,12 +370,14 @@ int main() {
     test_arbitrary_mounting_tare();
     test_linear_accel_rejection();
     test_hysteresis_cooldown_rearm();
+    test_indicator_projection();
+    test_app_controller_state_machine();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d assertion(s) failed.\n", g_failures);
         return EXIT_FAILURE;
     }
 
-    std::printf("\nALL HOST UNIT TESTS PASSED (5/5 suites).\n");
+    std::printf("\nALL HOST UNIT TESTS PASSED (7/7 suites).\n");
     return EXIT_SUCCESS;
 }

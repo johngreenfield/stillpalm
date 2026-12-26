@@ -1,4 +1,5 @@
 #include "audio/audio_feedback.hpp"
+#include "core/app_controller.hpp"
 #include "core/settings.hpp"
 #include "core/stillpalm_types.hpp"
 #include "imu/imu_task.hpp"
@@ -34,6 +35,15 @@ const char* board_to_string(m5::board_t board) {
     }
 }
 
+const char* app_mode_to_string(stillpalm::AppMode m) {
+    switch (m) {
+        case stillpalm::AppMode::Active:   return "ACTIVE";
+        case stillpalm::AppMode::Paused:   return "PAUSED";
+        case stillpalm::AppMode::TareMode: return "TARE_MODE";
+        default:                           return "ACTIVE";
+    }
+}
+
 }  // namespace
 
 extern "C" void app_main(void) {
@@ -43,10 +53,8 @@ extern "C" void app_main(void) {
     M5.begin(cfg);
 
     M5.Display.setBrightness(kBrightnessNormal);
-    M5.BtnA.setHoldThresh(kHoldThreshMs);
-    M5.BtnB.setHoldThresh(kHoldThreshMs);
 
-    ESP_LOGI(TAG, "StillPalm v0.1.0 boot (board=%s id=%d, %ldx%ld)",
+    ESP_LOGI(TAG, "StillPalm v0.1.1 boot (board=%s id=%d, %ldx%ld)",
              board_to_string(M5.getBoard()),
              static_cast<int>(M5.getBoard()),
              static_cast<long>(M5.Display.width()),
@@ -56,16 +64,21 @@ extern "C" void app_main(void) {
     store.init();
     stillpalm::AppSettings settings = store.load();
 
+    stillpalm::AppController controller(
+        settings.preset,
+        settings.audio_mode,
+        settings.indicator_mode,
+        kHoldThreshMs);
+
     stillpalm::AudioFeedback audio;
-    audio.init(settings.audio_mode);
+    audio.init(controller.audio_mode());
 
     stillpalm::LevelUI ui;
     ui.init();
 
     stillpalm::ImuTask imu_task;
-    imu_task.start(settings.preset);
+    imu_task.start(controller.preset());
 
-    bool paused = false;
     bool dimmed = false;
     uint32_t last_chime_count = 0;
     uint32_t last_activity_ms = millis_now();
@@ -75,65 +88,59 @@ extern "C" void app_main(void) {
     while (true) {
         M5.update();
         const uint32_t now_ms = millis_now();
-        bool button_activity = false;
 
-        // BtnA short press: Tare current orientation
-        if (M5.BtnA.wasClicked()) {
-            button_activity = true;
+        const auto actions = controller.update(
+            M5.BtnA.isPressed(),
+            M5.BtnB.isPressed(),
+            now_ms);
+
+        if (actions.request_tare) {
             imu_task.request_tare();
-            audio.play_tare();
-            ui.notify_tare(now_ms);
-            ESP_LOGI(TAG, "Tare requested");
+            ESP_LOGI(TAG, "Tare executed");
         }
 
-        // BtnA long press (>= 700 ms): Pause / Resume monitoring
-        if (M5.BtnA.wasHold()) {
-            button_activity = true;
-            paused = !paused;
-            imu_task.set_paused(paused);
-            audio.play_tare();
-            ESP_LOGI(TAG, "Monitoring %s", paused ? "PAUSED" : "RESUMED");
+        if (actions.mode_changed) {
+            imu_task.set_paused(controller.chimes_suppressed());
+            ESP_LOGI(TAG, "AppMode -> %s", app_mode_to_string(controller.mode()));
         }
 
-        // BtnB short press: Cycle sensitivity preset (Strict 8 -> Practice 15 -> Relaxed 25)
-        if (M5.BtnB.wasClicked()) {
-            button_activity = true;
-            settings.preset = stillpalm::next_preset(settings.preset);
+        if (actions.settings_changed) {
+            settings.preset = controller.preset();
+            settings.audio_mode = controller.audio_mode();
+            settings.indicator_mode = controller.indicator_mode();
             imu_task.set_preset(settings.preset);
-            store.save(settings);
-            ESP_LOGI(TAG, "Preset -> %s (%.0f deg)",
-                     stillpalm::preset_name(settings.preset),
-                     stillpalm::preset_threshold_deg(settings.preset));
-        }
-
-        // BtnB long press (>= 700 ms): Cycle audio mode (Chime -> Soft -> Mute)
-        if (M5.BtnB.wasHold()) {
-            button_activity = true;
-            settings.audio_mode = stillpalm::next_audio_mode(settings.audio_mode);
             audio.set_mode(settings.audio_mode);
             store.save(settings);
-            if (settings.audio_mode != stillpalm::AudioMode::Mute) {
-                audio.play_tare();
-            }
-            ESP_LOGI(TAG, "AudioMode -> %s", stillpalm::audio_mode_badge(settings.audio_mode));
+            ESP_LOGI(TAG, "Settings -> preset=%s, audio=%s, indicator=%s",
+                     stillpalm::preset_name(settings.preset),
+                     stillpalm::audio_mode_badge(settings.audio_mode),
+                     stillpalm::indicator_mode_label(settings.indicator_mode));
         }
 
-        if (M5.BtnA.isPressed() || M5.BtnB.isPressed()) {
-            button_activity = true;
+        if (actions.play_tare_tink) {
+            audio.play_tare();
+        }
+
+        if (actions.banner != stillpalm::BannerNotice::None) {
+            ui.notify_banner(actions.banner, now_ms);
         }
 
         const stillpalm::LevelSnapshot snap = imu_task.get_snapshot();
 
-        // Dispatch non-blocking audio chime & UI flash on new trigger event
+        // Dispatch non-blocking audio chime & UI flash on new trigger event (Active mode only)
         if (snap.chime_count != last_chime_count) {
             last_chime_count = snap.chime_count;
-            audio.play_chime();
-            ui.notify_chime(now_ms);
+            if (!controller.chimes_suppressed()) {
+                audio.play_chime();
+                ui.notify_chime(now_ms);
+            }
         }
 
-        // Auto-dim backlight after 30 s while paused or completely stationary
-        const bool active_motion = (!paused && snap.imu_ok && !snap.stationary);
-        if (button_activity || active_motion) {
+        // Auto-dim backlight after 30 s while paused or completely stationary;
+        // reset immediately on any button activity, mode change, or active movement.
+        const bool active_motion = (controller.mode() != stillpalm::AppMode::Paused &&
+                                    snap.imu_ok && !snap.stationary);
+        if (actions.any_button_activity || actions.mode_changed || active_motion) {
             last_activity_ms = now_ms;
             if (dimmed) {
                 M5.Display.setBrightness(kBrightnessNormal);
@@ -144,7 +151,11 @@ extern "C" void app_main(void) {
             dimmed = true;
         }
 
-        ui.render(snap, settings.audio_mode, now_ms);
+        ui.render(snap,
+                  controller.mode(),
+                  controller.indicator_mode(),
+                  controller.audio_mode(),
+                  now_ms);
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(kUiPeriodMs));
     }

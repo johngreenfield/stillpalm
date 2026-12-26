@@ -25,10 +25,10 @@ constexpr uint16_t kColLevel       = 0x07E8;  // Vibrant green
 constexpr uint16_t kColWarn        = 0xFD20;  // Warm amber
 constexpr uint16_t kColTriggered   = 0xF800;  // Bright red
 constexpr uint16_t kColPaused      = 0x6B4D;  // Muted grey
-constexpr uint16_t kColTareFlash   = 0x07FF;  // Cyan
+constexpr uint16_t kColTareCyan    = 0x07FF;  // Cyan
 
-constexpr uint32_t kTareFlashMs    = 280;
-constexpr uint32_t kTareBannerMs   = 900;
+constexpr uint32_t kTareFlashMs    = 300;
+constexpr uint32_t kBannerMs       = 1000;
 constexpr uint32_t kChimeFlashMs   = 350;
 
 void draw_degree_mark(M5Canvas& c, int32_t x, int32_t y, int32_t r, uint16_t col) {
@@ -61,16 +61,26 @@ bool LevelUI::init() {
     return true;
 }
 
-void LevelUI::notify_tare(uint32_t now_ms) {
-    tare_flash_until_ms_ = now_ms + kTareFlashMs;
-    tare_banner_until_ms_ = now_ms + kTareBannerMs;
+void LevelUI::notify_banner(BannerNotice notice, uint32_t now_ms) {
+    if (notice == BannerNotice::None) {
+        return;
+    }
+    banner_notice_ = notice;
+    banner_until_ms_ = now_ms + kBannerMs;
+    if (notice == BannerNotice::Tared) {
+        tare_flash_until_ms_ = now_ms + kTareFlashMs;
+    }
 }
 
 void LevelUI::notify_chime(uint32_t now_ms) {
     chime_flash_until_ms_ = now_ms + kChimeFlashMs;
 }
 
-void LevelUI::render(const LevelSnapshot& snap, AudioMode audio_mode, uint32_t now_ms) {
+void LevelUI::render(const LevelSnapshot& snap,
+                     AppMode app_mode,
+                     IndicatorMode indicator_mode,
+                     AudioMode audio_mode,
+                     uint32_t now_ms) {
     if (!sprite_ok_) {
         return;
     }
@@ -115,23 +125,27 @@ void LevelUI::render(const LevelSnapshot& snap, AudioMode audio_mode, uint32_t n
     canvas_.setCursor(width_ - bat_w - 5, 8);
     canvas_.print(bat_buf);
 
-    // --- 2. Center spirit-level reticle ---
+    // --- 2. Center spirit-level / rolling-ball reticle ---
     const int32_t cx = width_ / 2;
     const int32_t cy = (height_ >= 200) ? 108 : (height_ / 2);
     const int32_t outer_r = (width_ >= 120) ? 52 : (width_ / 2 - 6);
     const int32_t warn_r = static_cast<int32_t>(outer_r * 0.70f);
-    const int32_t bubble_r = (width_ >= 120) ? 10 : 7;
+    const int32_t dot_r = (width_ >= 120) ? 10 : 7;
 
+    const bool in_tare = (app_mode == AppMode::TareMode);
+    const bool in_paused = (app_mode == AppMode::Paused);
     const bool tare_flashing = (now_ms < tare_flash_until_ms_);
-    const bool chime_flashing = (now_ms < chime_flash_until_ms_);
+    const bool chime_flashing = (!in_tare && !in_paused && now_ms < chime_flash_until_ms_);
 
-    uint16_t zone_col = kColLevel;
-    if (snap.paused || !snap.imu_ok) {
-        zone_col = kColPaused;
+    uint16_t dot_col = kColLevel;
+    if (!snap.imu_ok || in_paused) {
+        dot_col = kColPaused;
+    } else if (in_tare) {
+        dot_col = kColTareCyan;
     } else if (snap.zone == ZoneState::Triggered) {
-        zone_col = kColTriggered;
+        dot_col = kColTriggered;
     } else if (snap.zone == ZoneState::Warn) {
-        zone_col = kColWarn;
+        dot_col = kColWarn;
     }
 
     // Crosshairs
@@ -144,13 +158,13 @@ void LevelUI::render(const LevelSnapshot& snap, AudioMode audio_mode, uint32_t n
     // Center bullseye dot
     canvas_.drawCircle(cx, cy, 3, kColDimLine);
 
-    // Outer threshold ring (thickened + colored on tare or chime flash)
+    // Outer threshold ring (cyan in TareMode / tare flash, red on chime/trigger, amber on warn)
     uint16_t ring_col = kColMuted;
-    if (tare_flashing) {
-        ring_col = kColTareFlash;
-    } else if (chime_flashing || (!snap.paused && snap.zone == ZoneState::Triggered)) {
+    if (in_tare || tare_flashing) {
+        ring_col = kColTareCyan;
+    } else if (chime_flashing || (!in_paused && snap.zone == ZoneState::Triggered)) {
         ring_col = kColTriggered;
-    } else if (!snap.paused && snap.zone == ZoneState::Warn) {
+    } else if (!in_paused && snap.zone == ZoneState::Warn) {
         ring_col = kColWarn;
     }
     canvas_.drawCircle(cx, cy, outer_r, ring_col);
@@ -159,32 +173,32 @@ void LevelUI::render(const LevelSnapshot& snap, AudioMode audio_mode, uint32_t n
         canvas_.drawCircle(cx, cy, outer_r - 2, ring_col);
     }
 
-    // Compute normalized bubble target in [-1, 1] from (g_rel.x, g_rel.y)
-    const float xy_mag = std::hypot(snap.g_rel.x, snap.g_rel.y);
-    const float frac = std::clamp(snap.tilt_deg / std::max(snap.threshold_deg, 1.0f), 0.0f, 1.0f);
-    float target_nx = 0.0f;
-    float target_ny = 0.0f;
-    if (xy_mag > 1e-4f) {
-        // Bubble floats toward the elevated edge (classic spirit level).
-        target_nx = (snap.g_rel.x / xy_mag) * frac;
-        target_ny = (-snap.g_rel.y / xy_mag) * frac;
-    }
+    // Project (g_rel.x, g_rel.y) according to RollingBall vs SpiritLevel indicator mode
+    const Vec2 target = project_reticle(snap.g_rel, snap.tilt_deg, snap.threshold_deg, indicator_mode);
 
     // Light visual smoothing at 30 Hz (responsive, zero jitter).
     constexpr float kAlpha = 0.45f;
-    bubble_nx_ += (target_nx - bubble_nx_) * kAlpha;
-    bubble_ny_ += (target_ny - bubble_ny_) * kAlpha;
+    dot_nx_ += (target.x - dot_nx_) * kAlpha;
+    dot_ny_ += (target.y - dot_ny_) * kAlpha;
 
-    const float max_travel = static_cast<float>(outer_r - bubble_r - 2);
-    const int32_t bx = cx + static_cast<int32_t>(std::lround(bubble_nx_ * max_travel));
-    const int32_t by = cy + static_cast<int32_t>(std::lround(bubble_ny_ * max_travel));
+    const float max_travel = static_cast<float>(outer_r - dot_r - 2);
+    const int32_t bx = cx + static_cast<int32_t>(std::lround(dot_nx_ * max_travel));
+    const int32_t by = cy + static_cast<int32_t>(std::lround(dot_ny_ * max_travel));
 
-    canvas_.fillCircle(bx, by, bubble_r, zone_col);
-    canvas_.drawCircle(bx, by, bubble_r, kColText);
-    // Subtle highlight inside bubble
-    canvas_.fillCircle(bx - bubble_r / 3, by - bubble_r / 3, 2, kColText);
+    if (indicator_mode == IndicatorMode::RollingBall) {
+        // Solid weighted ball with crisp specular highlight
+        canvas_.fillCircle(bx, by, dot_r, dot_col);
+        canvas_.drawCircle(bx, by, dot_r, kColText);
+        canvas_.fillCircle(bx - dot_r / 3, by - dot_r / 3, 2, kColText);
+    } else {
+        // Hollow/outlined spirit-level air bubble ring
+        canvas_.fillCircle(bx, by, dot_r, kColBg);
+        canvas_.drawCircle(bx, by, dot_r, dot_col);
+        canvas_.drawCircle(bx, by, dot_r - 1, dot_col);
+        canvas_.fillCircle(bx - dot_r / 3, by - dot_r / 3, 1, kColText);
+    }
 
-    // --- 3. Bottom readout, status banner, and control hints ---
+    // --- 3. Bottom readout, status banner, and contextual footer hints ---
     const int32_t y_readout = (height_ >= 200) ? 174 : (height_ - 40);
     char tilt_buf[16];
     std::snprintf(tilt_buf, sizeof(tilt_buf), "%.1f", snap.tilt_deg);
@@ -195,22 +209,32 @@ void LevelUI::render(const LevelSnapshot& snap, AudioMode audio_mode, uint32_t n
     const int32_t total_w = num_w + 10;
     const int32_t tx = (width_ - total_w) / 2;
 
-    canvas_.setTextColor(snap.paused ? kColPaused : kColText, kColBg);
+    const uint16_t num_col = in_paused ? kColPaused : kColText;
+    canvas_.setTextColor(num_col, kColBg);
     canvas_.setCursor(tx, y_readout);
     canvas_.print(tilt_buf);
-    draw_degree_mark(canvas_, tx + num_w + 5, y_readout + 4, 3,
-                     snap.paused ? kColPaused : kColText);
+    draw_degree_mark(canvas_, tx + num_w + 5, y_readout + 4, 3, num_col);
 
     // Status banner
     const char* status_str = "LEVEL";
     uint16_t status_col = kColLevel;
+    const bool banner_active = (banner_notice_ != BannerNotice::None) && (now_ms < banner_until_ms_);
+
     if (!snap.imu_ok) {
         status_str = "NO IMU";
         status_col = kColTriggered;
-    } else if (now_ms < tare_banner_until_ms_) {
-        status_str = "TARED";
-        status_col = kColTareFlash;
-    } else if (snap.paused) {
+    } else if (banner_active) {
+        switch (banner_notice_) {
+            case BannerNotice::Tared:  status_str = "TARED";  break;
+            case BannerNotice::Ball:   status_str = "BALL";   break;
+            case BannerNotice::Bubble: status_str = "BUBBLE"; break;
+            default:                   status_str = "LEVEL";  break;
+        }
+        status_col = kColTareCyan;
+    } else if (in_tare) {
+        status_str = "TARE MODE";
+        status_col = kColTareCyan;
+    } else if (in_paused) {
         status_str = "PAUSED";
         status_col = kColPaused;
     } else if (snap.zone == ZoneState::Triggered) {
@@ -227,11 +251,13 @@ void LevelUI::render(const LevelSnapshot& snap, AudioMode audio_mode, uint32_t n
     canvas_.setCursor((width_ - sw) / 2, y_readout + 28);
     canvas_.print(status_str);
 
-    // Compact control hint at bottom
+    // Contextual footer hint
     if (height_ >= 200) {
         canvas_.setTextSize(1);
-        canvas_.setTextColor(kColMuted, kColBg);
-        const char* hint = "A:Tare  B:Mode";
+        canvas_.setTextColor(in_tare ? kColTareCyan : kColMuted, kColBg);
+        const char* hint = in_tare   ? "A:Tare Hold:Done"
+                         : in_paused ? "A:Play  Hold:Tare"
+                                     : "A:Pause Hold:Tare";
         const int32_t hw = static_cast<int32_t>(std::strlen(hint)) * 6;
         canvas_.setCursor((width_ - hw) / 2, height_ - 13);
         canvas_.print(hint);

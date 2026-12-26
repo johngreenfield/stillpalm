@@ -11,6 +11,7 @@ constexpr const char* TAG = "SP_NVS";
 constexpr const char* kNamespace = "stillpalm";
 constexpr const char* kKeyPreset = "preset";
 constexpr const char* kKeyAudio = "audio";
+constexpr const char* kKeyIndicator = "ind_mode";
 }  // namespace
 
 bool SettingsStore::init() {
@@ -56,10 +57,15 @@ AppSettings SettingsStore::load() const {
     if (nvs_get_u8(handle, kKeyAudio, &raw) == ESP_OK && is_valid_audio_mode(raw)) {
         out.audio_mode = static_cast<AudioMode>(raw);
     }
+    if (nvs_get_u8(handle, kKeyIndicator, &raw) == ESP_OK && is_valid_indicator_mode(raw)) {
+        out.indicator_mode = static_cast<IndicatorMode>(raw);
+    }
 
     nvs_close(handle);
-    ESP_LOGI(TAG, "Loaded settings: preset=%s, audio=%s",
-             preset_name(out.preset), audio_mode_badge(out.audio_mode));
+    ESP_LOGI(TAG, "Loaded settings: preset=%s, audio=%s, indicator=%s",
+             preset_name(out.preset),
+             audio_mode_badge(out.audio_mode),
+             indicator_mode_label(out.indicator_mode));
     return out;
 }
 
@@ -78,6 +84,9 @@ bool SettingsStore::save(const AppSettings& settings) const {
     err = nvs_set_u8(handle, kKeyPreset, static_cast<uint8_t>(settings.preset));
     if (err == ESP_OK) {
         err = nvs_set_u8(handle, kKeyAudio, static_cast<uint8_t>(settings.audio_mode));
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, kKeyIndicator, static_cast<uint8_t>(settings.indicator_mode));
     }
     if (err == ESP_OK) {
         err = nvs_commit(handle);

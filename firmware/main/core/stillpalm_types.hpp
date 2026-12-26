@@ -162,6 +162,58 @@ constexpr bool is_valid_audio_mode(uint8_t raw) {
     return raw <= static_cast<uint8_t>(AudioMode::Mute);
 }
 
+enum class IndicatorMode : uint8_t {
+    RollingBall = 0,
+    SpiritLevel = 1,
+};
+
+constexpr const char* indicator_mode_label(IndicatorMode m) {
+    switch (m) {
+        case IndicatorMode::RollingBall: return "BALL";
+        case IndicatorMode::SpiritLevel: return "BUBBLE";
+        default:                         return "BALL";
+    }
+}
+
+constexpr IndicatorMode next_indicator_mode(IndicatorMode m) {
+    return (m == IndicatorMode::RollingBall) ? IndicatorMode::SpiritLevel
+                                             : IndicatorMode::RollingBall;
+}
+
+constexpr bool is_valid_indicator_mode(uint8_t raw) {
+    return raw <= static_cast<uint8_t>(IndicatorMode::SpiritLevel);
+}
+
+enum class AppMode : uint8_t {
+    Active = 0,
+    Paused = 1,
+    TareMode = 2,
+};
+
+struct Vec2 {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+// Project tared relative gravity/up vector into normalized reticle coordinates in [-1, 1].
+// - SpiritLevel: moves toward the elevated (high) side like an air bubble.
+// - RollingBall: moves toward the dipped (low) side like a rolling Baoding ball.
+inline Vec2 project_reticle(const Vec3& g_rel,
+                            float tilt_deg,
+                            float threshold_deg,
+                            IndicatorMode mode) {
+    const float xy_mag = std::hypot(g_rel.x, g_rel.y);
+    if (xy_mag <= 1e-4f) {
+        return {0.0f, 0.0f};
+    }
+    const float frac = std::clamp(tilt_deg / std::max(threshold_deg, 1.0f), 0.0f, 1.0f);
+    const float sign = (mode == IndicatorMode::SpiritLevel) ? 1.0f : -1.0f;
+    return {
+        sign * (g_rel.x / xy_mag) * frac,
+        sign * (-g_rel.y / xy_mag) * frac,
+    };
+}
+
 enum class ZoneState : uint8_t {
     Level = 0,
     Warn = 1,
