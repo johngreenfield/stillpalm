@@ -8,6 +8,7 @@ firmware/sdkconfig.old
 firmware/managed_components
 firmware/dependencies.lock
 
-# Release output folders
+# Release & host test output folders
 releases/
 dist/
+tests/build/
