@@ -1,0 +1,13 @@
+AGENTS.md
+docs/
+
+# ESP-IDF build & configuration artifacts
+firmware/build_*
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components
+firmware/dependencies.lock
+
+# Release output folders
+releases/
+dist/
