@@ -99,3 +99,9 @@ StillPalm is a pure **ESP-IDF v6.1.1** C++20 project (no Arduino component) usin
 * **v0.2 (Planned):** On-device practice session logging and post-session summary (`% time level`, chime count, max tilt, longest steady streak) with partition-agnostic storage.
 * **v0.3 (Planned):** Dual-hand synchronization over ESP-NOW (paired StickS3 + StickC with synchronized countdown tare and optional cross-device audio relay).
 * **v0.4 (Planned):** Flutter Android companion app over NimBLE GATT for session history, 2D polar tilt heatmaps, left/right symmetry charts, and custom tuning.
+
+---
+
+## License
+
+StillPalm is released under the [MIT License](LICENSE).
